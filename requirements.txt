@@ -1,0 +1,9 @@
+pdfplumber
+PyMupdf
+regex
+spacy
+tiktoken
+faiss-cpu
+pandas
+numpy
+python-dotenv
