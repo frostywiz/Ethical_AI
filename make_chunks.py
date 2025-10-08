@@ -3,6 +3,7 @@ import re
 from constants import KJV_BOOKS
 from pathlib import Path
 import time
+import os
 
 # Looser matchers for PDFs with odd formatting
 BOOK_ANY_PAT = re.compile(rf"\b({'|'.join(re.escape(b) for b in KJV_BOOKS)})\b", re.IGNORECASE)
@@ -213,19 +214,43 @@ def chunk_kjv(pdf_path: Path, dst_dir: Path):
         return
 
 
+    # configurable max seconds allowed per chapter before fallback
+    MAX_CHAPTER_SECONDS = int(os.getenv("MAX_CHAPTER_SECONDS", "30"))
+
     # write chunks per chapter, token-aware with overlap
     overall_write_start = time.perf_counter()
     for book, chapters in data.items():
         book_start = time.perf_counter()
         print(f"  Writing chunks for book: {book} ({len(chapters)} chapters)...", flush=True)
         for ch_num, verse_list in chapters.items():
+            chapter_start = time.perf_counter()
             buf: list[tuple[int, str, int]] = []
             toks = 0
             part = 1
             i = 0
+            chunk_count = 0
+            timed_out = False
             while i < len(verse_list):
+                # periodic elapsed check to show progress (every 50 iterations)
+                elapsed = time.perf_counter() - chapter_start
+                if chunk_count and (chunk_count % 50 == 0):
+                    print(f"    book={book} ch={ch_num} chunks_written={chunk_count} elapsed={elapsed:.1f}s", flush=True)
+
+                # safety: if chapter processing is taking too long, flush remaining verses as a fallback chunk
+                if elapsed > MAX_CHAPTER_SECONDS:
+                    print(f"    [WARN] chapter {book} {ch_num} exceeded {MAX_CHAPTER_SECONDS}s — flushing remainder as fallback chunk", flush=True)
+                    # build a single chunk from remaining verses
+                    remaining = verse_list[i:]
+                    if remaining:
+                        header = f"{book} {ch_num}\n"
+                        body = "\n".join(f"{book} {ch_num}:{v} {t}" for v, t, _ in remaining)
+                        content = header + body
+                        fname = f"{book.replace(' ','_')}_{ch_num:03d}_{part:02d}_TIMEDOUT.txt"
+                        write_text_to_file(dst_dir / fname, content)
+                    timed_out = True
+                    break
+
                 vnum, vtxt, vtok = verse_list[i]
-                # use precomputed verse token counts (vtok)
                 ltoks = vtok
                 if toks + ltoks <= TARGET_TOKENS or not buf:
                     buf.append((vnum, vtxt, ltoks))
@@ -238,15 +263,20 @@ def chunk_kjv(pdf_path: Path, dst_dir: Path):
                     fname = f"{book.replace(' ','_')}_{ch_num:03d}_{part:02d}.txt"
                     write_text_to_file(dst_dir / fname, content)
                     part += 1
+                    chunk_count += 1
                     # overlap: keep the last few verses
                     buf = buf[-5:]
                     toks = sum(x[2] for x in buf)
-            if buf:
+            # final flush for this chapter if we didn't timeout
+            if not timed_out and buf:
                 header = f"{book} {ch_num}\n"
                 body = "\n".join(f"{book} {ch_num}:{v} {t}" for v, t, _ in buf)
                 content = header + body
                 fname = f"{book.replace(' ','_')}_{ch_num:03d}_{part:02d}.txt"
                 write_text_to_file(dst_dir / fname, content)
+                chunk_count += 1
+            chapter_elapsed = time.perf_counter() - chapter_start
+            print(f"    finished chapter {book} {ch_num} — chunks: {chunk_count} time={chapter_elapsed:.1f}s", flush=True)
         book_elapsed = time.perf_counter() - book_start
         print(f"    finished {book} in {book_elapsed:.1f}s", flush=True)
     overall_elapsed = time.perf_counter() - overall_write_start
