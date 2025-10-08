@@ -1,17 +1,18 @@
 from utils import BOOK_PAT, CHAPTER_PAT, VERSE_PAT, DATA_DIR, OUT_DIR, TARGET_TOKENS, OVERLAP_TOKENS, roman_to_int, ensure_dir, extract_text_from_pdf, count_tokens, write_text_to_file, match_book_name
 import re
 from constants import KJV_BOOKS
+from pathlib import Path
+import time
 
 # Looser matchers for PDFs with odd formatting
 BOOK_ANY_PAT = re.compile(rf"\b({'|'.join(re.escape(b) for b in KJV_BOOKS)})\b", re.IGNORECASE)
 CHAPTER_PAT_2 = re.compile(r"^\s*(CHAP\.?|Chap\.?|CHAPTER|Chapter)\s*([IVXLCDM\d]+)\b")
-from pathlib import Path
-
 def chunk_kjv(pdf_path: Path, dst_dir: Path):
     """
     KJV-aware parsing: Book -> Chapter -> Verse, then token-aware chunks with overlap.
     """
     ensure_dir(dst_dir)
+    t_start_run = time.perf_counter()
     lines = extract_text_from_pdf(pdf_path)
 
     data: dict[str, dict[int, list[tuple[int, str]]]] = {}
@@ -137,25 +138,46 @@ def chunk_kjv(pdf_path: Path, dst_dir: Path):
                             current_chapter = ch_num
                             data[current_book].setdefault(current_chapter, [])
                         if 1 <= (vnum or 0) <= 176:
-                            data[current_book][current_chapter].append((vnum, txt))
+                            # compute token count once for this verse (include book+chapter:verse context)
+                            vtoks = count_tokens(f"{current_book} {ch_num}:{vnum} {txt}\n")
+                            data[current_book][current_chapter].append((vnum, txt, vtoks))
                             continue
                 elif verse_only_grp and current_chapter:
                     vnum = int(verse_only_grp)
                     if 1 <= vnum <= 176:
-                        data[current_book][current_chapter].append((vnum, txt))
+                        vtoks = count_tokens(f"{current_book} {current_chapter}:{vnum} {txt}\n")
+                        data[current_book][current_chapter].append((vnum, txt, vtoks))
                         continue
             # treat as continuation only when we already have a chapter and at least one verse
             if current_chapter and data[current_book].get(current_chapter):
-                vnum, vtxt = data[current_book][current_chapter][-1]
-                data[current_book][current_chapter][-1] = (vnum, (vtxt + " " + s).strip())
+                vnum, vtxt, vtoks = data[current_book][current_chapter][-1]
+                newtxt = (vtxt + " " + s).strip()
+                newtoks = count_tokens(f"{current_book} {current_chapter}:{vnum} {newtxt}\n")
+                data[current_book][current_chapter][-1] = (vnum, newtxt, newtoks)
 
     # remove empties
     for b in list(data.keys()):
         for ch in list(data[b].keys()):
             if not data[b][ch]:
                 del data[b][ch]
+        # don't delete a book that was explicitly parsed from the TOC;
+        # keep it (possibly empty) for counting and later inspection
+        # (we'll ensure a placeholder chapter below)
         if not data[b]:
-            del data[b]
+            # remove only if this book was not found in the TOC
+            toc_canons = {canon for (_raw, canon) in toc_parsed}
+            if b not in toc_canons:
+                del data[b]
+
+    # Ensure TOC-derived canonical books appear in data (add an empty chapter placeholder
+    # so the book/chapter counts reflect the TOC even if no verses were parsed)
+    toc_canons = {canon for (_raw, canon) in toc_parsed}
+    for canon in toc_canons:
+        if canon not in data:
+            data[canon] = {}
+        # if no chapters recorded, add a placeholder chapter (no verses)
+        if not data[canon]:
+            data[canon].setdefault(1, [])
 
     # totals and sanity check — if we found very few verses, fall back to generic token chunking
     total_books = len(data)
@@ -192,37 +214,44 @@ def chunk_kjv(pdf_path: Path, dst_dir: Path):
 
 
     # write chunks per chapter, token-aware with overlap
+    overall_write_start = time.perf_counter()
     for book, chapters in data.items():
+        book_start = time.perf_counter()
+        print(f"  Writing chunks for book: {book} ({len(chapters)} chapters)...", flush=True)
         for ch_num, verse_list in chapters.items():
-            buf: list[tuple[int, str]] = []
+            buf: list[tuple[int, str, int]] = []
             toks = 0
             part = 1
             i = 0
             while i < len(verse_list):
-                vnum, vtxt = verse_list[i]
-                line = f"{book} {ch_num}:{vnum} {vtxt}"
-                ltoks = count_tokens(line + "\n")
+                vnum, vtxt, vtok = verse_list[i]
+                # use precomputed verse token counts (vtok)
+                ltoks = vtok
                 if toks + ltoks <= TARGET_TOKENS or not buf:
-                    buf.append((vnum, vtxt))
+                    buf.append((vnum, vtxt, ltoks))
                     toks += ltoks
                     i += 1
                 else:
                     header = f"{book} {ch_num}\n"
-                    body = "\n".join(f"{book} {ch_num}:{v} {t}" for v, t in buf)
+                    body = "\n".join(f"{book} {ch_num}:{v} {t}" for v, t, _ in buf)
                     content = header + body
                     fname = f"{book.replace(' ','_')}_{ch_num:03d}_{part:02d}.txt"
                     write_text_to_file(dst_dir / fname, content)
                     part += 1
                     # overlap: keep the last few verses
                     buf = buf[-5:]
-                    toks = count_tokens("\n".join(f"{book} {ch_num}:{v} {t}" for v,t in buf))
+                    toks = sum(x[2] for x in buf)
             if buf:
                 header = f"{book} {ch_num}\n"
-                body = "\n".join(f"{book} {ch_num}:{v} {t}" for v, t in buf)
+                body = "\n".join(f"{book} {ch_num}:{v} {t}" for v, t, _ in buf)
                 content = header + body
                 fname = f"{book.replace(' ','_')}_{ch_num:03d}_{part:02d}.txt"
                 write_text_to_file(dst_dir / fname, content)
-                
+        book_elapsed = time.perf_counter() - book_start
+        print(f"    finished {book} in {book_elapsed:.1f}s", flush=True)
+    overall_elapsed = time.perf_counter() - overall_write_start
+    print(f"  Chunk writing completed in {overall_elapsed:.1f}s (total run {time.perf_counter()-t_start_run:.1f}s)", flush=True)
+    
 def looks_like_kjv(stem: str) -> bool:
     s = stem.lower()
     hints = ["kjv", "kingjames", "king_james", "king-james", "holy_bible_kjv"]

@@ -1,4 +1,5 @@
 **chunks_old**
+/chunks/
 .env
 **pycache**/
 .venv

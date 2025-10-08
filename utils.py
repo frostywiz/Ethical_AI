@@ -25,25 +25,23 @@ def match_book_name(line: str):
     if not s:
         return None
     norm_line = _normalize(s)
-    # check aliases first
+
+    # 1) aliases: require whole-word match of alias in normalized line
     for alt, canon in ALIASES.items():
-        if alt in norm_line:
+        if re.search(rf'\b{re.escape(alt)}\b', norm_line):
             return canon
-    # direct normalized match / substring checks
-    # require at least 3 chars in the normalized line and only match when
-    # the canonical book name appears in the normalized text (avoid empty/short matches)
+
+    # 2) clear heading matches: exact equality or starts-with canonical book name
     for b in KJV_BOOKS:
         bnorm = _normalize(b)
-        if bnorm and len(norm_line) >= 3 and bnorm in norm_line:
+        if not bnorm:
+            continue
+        if norm_line == bnorm or norm_line.startswith(bnorm + " "):
             return b
-    # handle "Book of X" forms (e.g. "The First Book of Moses called Genesis")
-    m = re.search(r'\b(?:the\s+)?book\s+of\s+([a-z0-9 ]{3,60})\b', norm_line)
-    if m:
-        name = m.group(1).strip()
-        for b in KJV_BOOKS:
-            if _normalize(name) in _normalize(b) or _normalize(b) in _normalize(name):
-                return b
-    # numeric-prefixed books (1/2/3 Samuel, Corinthians, Thessalonians, etc.)
+
+    # 3) numeric-prefixed books (1/2/3 Samuel, Corinthians, John epistles, etc.)
+    #    match only when the numeral/ordinal/roman corresponds to this specific book
+    ord_map = {'first':'1','second':'2','third':'3'}
     for b in KJV_BOOKS:
         if b and b[0].isdigit():
             parts = b.split(" ", 1)
@@ -51,10 +49,61 @@ def match_book_name(line: str):
                 continue
             arabic, base = parts[0], parts[1]
             base_norm = _normalize(base)
-            if base_norm and base_norm in norm_line:
-                # look for a numeral indicator in the line (arabic, roman, or ordinal)
-                if re.search(rf'\b{arabic}\b', norm_line) or _roman_re.search(s) or _ord_re.search(s):
+            if base_norm and re.search(rf'\b{re.escape(base_norm)}\b', norm_line):
+                # 3a: arabic (e.g., "1 John")
+                if re.search(rf'\b{arabic}\b', norm_line):
                     return b
+                # 3b: roman numerals (I, II, III) — convert and compare
+                m_roman = _roman_re.search(s)
+                if m_roman:
+                    try:
+                        from __main__ import roman_to_int as _rt  # try to reuse if present; fallback defined later
+                        rint = _rt(m_roman.group(0))
+                    except Exception:
+                        from utils import roman_to_int as _rt2
+                        rint = _rt2(m_roman.group(0))
+                    if rint and str(rint) == arabic:
+                        return b
+                # 3c: ordinal words ("first","second","third")
+                m_ord = re.search(r'\b(first|second|third)\b', norm_line, re.I)
+                if m_ord:
+                    if ord_map.get(m_ord.group(1).lower()) == arabic:
+                        return b
+
+    # 4) explicit "First/Second/Third Epistle of ..." patterns (covers "Second Epistle of John", etc.)
+    m_ep = re.search(r'\b(first|second|third|1|2|3)\b[^a-z0-9]{0,8}epistl', norm_line)
+    if m_ep:
+        num_word = m_ep.group(1).lower()
+        num = {'first':'1','second':'2','third':'3','1':'1','2':'2','3':'3'}.get(num_word)
+        if num:
+            for b in KJV_BOOKS:
+                if b.startswith(num + " "):
+                    base_norm = _normalize(b.split(" ",1)[1])
+                    if re.search(rf'\b{re.escape(base_norm)}\b', norm_line):
+                        return b
+
+    # 5) "Book of X" forms (e.g. "The First Book of Moses, called Genesis")
+    m = re.search(r'\b(?:the\s+)?book\s+of\s+([a-z0-9 ]{3,80})\b', norm_line)
+    if m:
+        name = m.group(1).strip()
+        for b in KJV_BOOKS:
+            if re.search(rf'\b{re.escape(_normalize(name))}\b', _normalize(b)) or re.search(rf'\b{re.escape(_normalize(b))}\b', _normalize(name)):
+                return b
+
+    # 6) conservative short-line fallback: require most tokens of the line to match the book tokens
+    if len(s) <= 60:
+        connectors = {"the","of","and","book","song","songs","called","first","second","third"}
+        tokens = [t for t in norm_line.split() if t]
+        if not tokens:
+            return None
+        for b in KJV_BOOKS:
+            btokens = _normalize(b).split()
+            if not btokens:
+                continue
+            non_connectors = [t for t in tokens if t not in connectors]
+            if non_connectors and all(t in btokens for t in non_connectors) and len(tokens) <= len(btokens) + 2:
+                return b
+
     return None
 
 BOOK_PAT = re.compile(rf"^({'|'.join(re.escape(b) for b in KJV_BOOKS)})\b", re.IGNORECASE)

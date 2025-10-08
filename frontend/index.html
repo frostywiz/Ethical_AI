@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ethical AI — UI</title>
+  <!-- small SVG favicon to avoid /favicon.ico 404 -->
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="index.css" />
+</head>
+<body>
+  <h1>Ethical AI — Test UI</h1>
+  <p>Ask a question and optionally include how many retrieved passages to use (top_k).</p>
+
+  <label>Question</label>
+  <textarea id="question" placeholder="Ask something (e.g. Should I...?)"></textarea>
+
+  <label style="display:block; margin-top:8px;">top_k (optional)</label>
+  <input id="top_k" type="text" placeholder="8 (leave blank for default)" />
+
+  <div style="margin-top:10px;">
+    <button id="askBtn">Ask</button>
+    <span id="status" class="meta"></span>
+  </div>
+
+  <div id="output" class="result" style="display:none"></div>
+  <div id="citations" class="meta"></div>
+
+  <script>
+    // BACKEND_URL: update if your ai_app runs on a different host/port
+    const BACKEND_URL = "http://127.0.0.1:9000/ask";
+
+    const askBtn = document.getElementById("askBtn");
+    const questionEl = document.getElementById("question");
+    const topkEl = document.getElementById("top_k");
+    const statusEl = document.getElementById("status");
+    const outputEl = document.getElementById("output");
+    const citationsEl = document.getElementById("citations");
+
+    async function doAsk() {
+      const q = questionEl.value.trim();
+      if (!q) {
+        alert("Please enter a question.");
+        return;
+      }
+      const topk = topkEl.value.trim() ? parseInt(topkEl.value.trim(), 10) : undefined;
+      statusEl.textContent = "Sending...";
+      outputEl.style.display = "none";
+      citationsEl.textContent = "";
+
+      try {
+        const payload = topk ? { question: q, top_k: topk } : { question: q };
+        const resp = await fetch(BACKEND_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          const txt = await resp.text();
+          throw new Error(`Server error ${resp.status}: ${txt}`);
+        }
+        const data = await resp.json();
+        outputEl.style.display = "block";
+        outputEl.textContent = data.answer ?? JSON.stringify(data, null, 2);
+        if (data.citations && data.citations.length) {
+          citationsEl.textContent = "Citations: " + data.citations.join(", ");
+        } else {
+          citationsEl.textContent = "";
+        }
+        statusEl.textContent = "Done";
+      } catch (err) {
+        statusEl.textContent = "Error";
+        outputEl.style.display = "block";
+        outputEl.textContent = "Error calling backend: " + (err.message || err);
+      }
+    }
+
+    askBtn.addEventListener("click", doAsk);
+
+    // New: allow Enter to submit the question (Shift+Enter inserts newline)
+    questionEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();       // prevent newline
+        doAsk();                 // submit
+      }
+    });
+  </script>
+</body>
+</html>
